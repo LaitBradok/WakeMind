@@ -1,16 +1,24 @@
 package com.wakemind.alarm
 
 import android.Manifest
+import android.app.ActivityManager
+import android.app.AlertDialog
 import android.app.NotificationManager
 import android.app.TimePickerDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Process
 import android.provider.Settings
 import android.view.inputmethod.InputMethodManager
+import android.widget.ScrollView
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -18,28 +26,53 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.wakemind.alarm.alarm.AlarmScheduler
+import com.wakemind.alarm.alarm.AlarmService
 import com.wakemind.alarm.data.AppPreferences
 import com.wakemind.alarm.databinding.ActivityMainBinding
 import com.wakemind.alarm.sleep.SleepCalculator
 import com.wakemind.alarm.sleep.SleepTracker
 import com.wakemind.alarm.sleep.SleepTrackingService
 import com.wakemind.alarm.utils.TimeUtils
+import java.io.PrintWriter
+import java.io.StringWriter
+import java.util.Date
+import kotlin.system.exitProcess
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
     private lateinit var prefs: AppPreferences
     private var updating = false
+    private var alarmLaunchWarningShown = false
+    private var trackerStartWarningShown = false
 
     private val permissionsLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
-        refresh()
+        if (::binding.isInitialized) {
+            refresh()
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        installCrashHandler()
+        prefs = AppPreferences(this)
+        resetStuckAlarmFlagIfNeeded()
+
+        // Диалог показывается до загрузки основной разметки. Благодаря этому
+        // сохранённый стек-трейс доступен даже после краша внутри inflate().
+        val lastCrash = readLastCrash()
+        if (!lastCrash.isNullOrEmpty()) {
+            showCrashDialog(lastCrash)
+            return
+        }
+
+        initializeMainScreen()
+    }
+
+    private fun initializeMainScreen() {
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
@@ -48,8 +81,6 @@ class MainActivity : AppCompatActivity() {
             view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
             insets
         }
-
-        prefs = AppPreferences(this)
 
         binding.switchAlarm.setOnCheckedChangeListener { _, checked ->
             if (updating) return@setOnCheckedChangeListener
@@ -72,32 +103,244 @@ class MainActivity : AppCompatActivity() {
         binding.btnPermissions.setOnClickListener {
             requestNextPermission()
         }
+
+        binding.root.post {
+            if (!isFinishing && !isDestroyed) {
+                requestInitialPermissionsIfNeeded()
+            }
+        }
     }
 
     override fun onResume() {
         super.onResume()
 
+        // В режиме показа отчёта о краше главный экран намеренно не создан.
+        if (!::binding.isInitialized || !::prefs.isInitialized) return
+
         if (prefs.alarmRinging) {
+            openAlarmScreenSafely()
+        }
+
+        if (prefs.alarmEnabled) {
+            runCatching {
+                AlarmScheduler.schedule(this)
+            }
+        }
+
+        if (prefs.trackerEnabled) {
+            startSleepTrackerSafely(notifyAboutError = true)
+        }
+
+        refresh()
+    }
+
+    private fun installCrashHandler() {
+        if (crashHandlerInstalled) return
+
+        synchronized(crashHandlerLock) {
+            if (crashHandlerInstalled) return
+
+            val app = applicationContext
+            val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
+
+            val installed = runCatching {
+                Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+                    runCatching {
+                        val report = buildCrashReport(app, thread, throwable)
+
+                        // commit() используется намеренно: процесс сейчас будет
+                        // завершён, и отложенная запись apply() могла бы потеряться.
+                        app.getSharedPreferences(
+                            DIAGNOSTICS_PREFS,
+                            Context.MODE_PRIVATE
+                        ).edit()
+                            .putString(KEY_LAST_CRASH, report)
+                            .commit()
+                    }
+
+                    if (previousHandler != null) {
+                        previousHandler.uncaughtException(thread, throwable)
+                    } else {
+                        Process.killProcess(Process.myPid())
+                        exitProcess(10)
+                    }
+                }
+            }.isSuccess
+
+            crashHandlerInstalled = installed
+        }
+    }
+
+    private fun readLastCrash(): String? {
+        return runCatching {
+            getSharedPreferences(
+                DIAGNOSTICS_PREFS,
+                Context.MODE_PRIVATE
+            ).getString(KEY_LAST_CRASH, null)
+        }.getOrNull()
+    }
+
+    private fun clearLastCrash(): Boolean {
+        return runCatching {
+            getSharedPreferences(
+                DIAGNOSTICS_PREFS,
+                Context.MODE_PRIVATE
+            ).edit()
+                .remove(KEY_LAST_CRASH)
+                .commit()
+        }.getOrDefault(false)
+    }
+
+    private fun showCrashDialog(report: String) {
+        val density = resources.displayMetrics.density
+        val padding = (20 * density).toInt()
+
+        val reportText = TextView(this).apply {
+            text = report
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            setTextIsSelectable(true)
+            setPadding(padding, padding, padding, padding)
+        }
+
+        val scrollView = ScrollView(this).apply {
+            addView(reportText)
+        }
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("WakeMind: последний сбой")
+            .setMessage(
+                "Ниже точная причина предыдущего вылета. " +
+                    "Скопируйте текст и отправьте его для диагностики."
+            )
+            .setView(scrollView)
+            .setPositiveButton("Скопировать") { _, _ ->
+                val copied = runCatching {
+                    val clipboard = getSystemService(
+                        Context.CLIPBOARD_SERVICE
+                    ) as ClipboardManager
+                    clipboard.setPrimaryClip(
+                        ClipData.newPlainText("WakeMind crash report", report)
+                    )
+                }.isSuccess
+
+                if (!copied) {
+                    Toast.makeText(
+                        this,
+                        "Не удалось скопировать отчёт. Откройте приложение ещё раз.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    // Отчёт не удалён: recovery-диалог появится снова.
+                    finish()
+                    return@setPositiveButton
+                }
+
+                if (clearLastCrash()) {
+                    Toast.makeText(
+                        this,
+                        "Отчёт скопирован",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    recreate()
+                } else {
+                    Toast.makeText(
+                        this,
+                        "Отчёт скопирован, но не удалось очистить журнал",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    finish()
+                }
+            }
+            .setNeutralButton("Удалить") { _, _ ->
+                if (clearLastCrash()) {
+                    recreate()
+                } else {
+                    Toast.makeText(
+                        this,
+                        "Не удалось удалить отчёт",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    finish()
+                }
+            }
+            .setNegativeButton("Закрыть") { _, _ ->
+                // Отчёт сохраняется и будет доступен при следующем запуске.
+                finish()
+            }
+            .setCancelable(false)
+            .create()
+
+        val shown = runCatching {
+            dialog.show()
+        }.isSuccess
+
+        if (!shown && !::binding.isInitialized) {
+            Toast.makeText(
+                this,
+                "Не удалось показать отчёт. Он сохранён для следующего запуска.",
+                Toast.LENGTH_LONG
+            ).show()
+            initializeMainScreen()
+        }
+    }
+
+    private fun resetStuckAlarmFlagIfNeeded() {
+        if (!prefs.alarmRinging) return
+
+        if (!isAlarmServiceRunning()) {
+            prefs.alarmRinging = false
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun isAlarmServiceRunning(): Boolean {
+        return runCatching {
+            val manager = getSystemService(
+                Context.ACTIVITY_SERVICE
+            ) as ActivityManager
+
+            manager.getRunningServices(Int.MAX_VALUE).any { service ->
+                service.service.packageName == packageName &&
+                    service.service.className == AlarmService::class.java.name
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun openAlarmScreenSafely() {
+        runCatching {
             startActivity(
                 Intent(this, AlarmActivity::class.java).addFlags(
                     Intent.FLAG_ACTIVITY_NEW_TASK or
                         Intent.FLAG_ACTIVITY_SINGLE_TOP
                 )
             )
-        }
-
-        if (prefs.alarmEnabled) {
-            AlarmScheduler.schedule(this)
-        }
-
-        if (prefs.trackerEnabled) {
-            try {
-                SleepTrackingService.start(this)
-            } catch (e: Exception) {
+        }.onFailure { error ->
+            if (!alarmLaunchWarningShown) {
+                alarmLaunchWarningShown = true
+                Toast.makeText(
+                    this,
+                    "Не удалось открыть экран будильника: " +
+                        error.javaClass.simpleName,
+                    Toast.LENGTH_LONG
+                ).show()
             }
         }
+    }
 
-        refresh()
+    private fun startSleepTrackerSafely(notifyAboutError: Boolean) {
+        runCatching {
+            SleepTrackingService.start(this)
+        }.onFailure { error ->
+            if (notifyAboutError && !trackerStartWarningShown) {
+                trackerStartWarningShown = true
+                Toast.makeText(
+                    this,
+                    "HiOS не разрешила запустить трекер: " +
+                        error.javaClass.simpleName,
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
     }
 
     private fun hasPermission(permission: String): Boolean {
@@ -112,12 +355,64 @@ class MainActivity : AppCompatActivity() {
             !hasPermission(Manifest.permission.POST_NOTIFICATIONS)
     }
 
-    private fun onAlarmToggled(enabled: Boolean) {
+    private fun missingRuntimePermissions(): List<String> {
+        val missing = mutableListOf<String>()
 
+        if (!hasPermission(Manifest.permission.CAMERA)) {
+            missing.add(Manifest.permission.CAMERA)
+        }
+
+        if (needsNotificationPermission()) {
+            missing.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+
+        return missing
+    }
+
+    private fun requestInitialPermissionsIfNeeded() {
+        val diagnostics = getSharedPreferences(
+            DIAGNOSTICS_PREFS,
+            Context.MODE_PRIVATE
+        )
+
+        if (diagnostics.getBoolean(KEY_PERMISSIONS_REQUESTED, false)) return
+
+        val missing = missingRuntimePermissions()
+        diagnostics.edit()
+            .putBoolean(KEY_PERMISSIONS_REQUESTED, true)
+            .apply()
+
+        if (missing.isEmpty()) return
+
+        runCatching {
+            permissionsLauncher.launch(missing.toTypedArray())
+        }.onFailure {
+            diagnostics.edit()
+                .remove(KEY_PERMISSIONS_REQUESTED)
+                .apply()
+            Toast.makeText(
+                this,
+                "Не удалось открыть запрос разрешений",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    private fun onAlarmToggled(enabled: Boolean) {
         prefs.alarmEnabled = enabled
 
         if (enabled) {
-            AlarmScheduler.schedule(this)
+            val scheduled = runCatching {
+                AlarmScheduler.schedule(this)
+            }.isSuccess
+
+            if (!scheduled) {
+                Toast.makeText(
+                    this,
+                    "Не удалось установить будильник. Проверьте разрешения.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
 
             if (!AlarmScheduler.canScheduleExact(this) ||
                 !hasPermission(Manifest.permission.CAMERA) ||
@@ -130,7 +425,9 @@ class MainActivity : AppCompatActivity() {
                 ).show()
             }
         } else {
-            AlarmScheduler.cancel(this)
+            runCatching {
+                AlarmScheduler.cancel(this)
+            }
         }
 
         refresh()
@@ -143,7 +440,9 @@ class MainActivity : AppCompatActivity() {
                 prefs.setAlarmTime(hour, minute)
 
                 if (prefs.alarmEnabled) {
-                    AlarmScheduler.schedule(this)
+                    runCatching {
+                        AlarmScheduler.schedule(this)
+                    }
                 }
 
                 refresh()
@@ -155,29 +454,23 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun onTrackerToggled(enabled: Boolean) {
-
         prefs.trackerEnabled = enabled
 
         if (enabled) {
             if (needsNotificationPermission()) {
-                permissionsLauncher.launch(
-                    arrayOf(Manifest.permission.POST_NOTIFICATIONS)
-                )
+                runCatching {
+                    permissionsLauncher.launch(
+                        arrayOf(Manifest.permission.POST_NOTIFICATIONS)
+                    )
+                }
             }
 
             prefs.clearSleepSession()
-
-            try {
-                SleepTrackingService.start(this)
-            } catch (e: Exception) {
-                Toast.makeText(
-                    this,
-                    "Не удалось запустить трекер",
-                    Toast.LENGTH_LONG
-                ).show()
-            }
+            startSleepTrackerSafely(notifyAboutError = true)
         } else {
-            SleepTrackingService.stop(this)
+            runCatching {
+                SleepTrackingService.stop(this)
+            }
             prefs.clearSleepSession()
         }
 
@@ -185,7 +478,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun saveAge() {
-
         val age = binding.etAge.text.toString().trim().toIntOrNull()
 
         if (age == null || age < 1 || age > 120) {
@@ -209,19 +501,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun requestNextPermission() {
-
-        val missing = mutableListOf<String>()
-
-        if (!hasPermission(Manifest.permission.CAMERA)) {
-            missing.add(Manifest.permission.CAMERA)
-        }
-
-        if (needsNotificationPermission()) {
-            missing.add(Manifest.permission.POST_NOTIFICATIONS)
-        }
+        val missing = missingRuntimePermissions()
 
         if (missing.isNotEmpty()) {
-            permissionsLauncher.launch(missing.toTypedArray())
+            runCatching {
+                permissionsLauncher.launch(missing.toTypedArray())
+            }.onFailure {
+                Toast.makeText(
+                    this,
+                    "Не удалось открыть запрос разрешений",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
             return
         }
 
@@ -275,23 +566,21 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openSettings(intent: Intent) {
-        try {
+        runCatching {
             startActivity(intent)
-        } catch (e: Exception) {
-            try {
+        }.onFailure {
+            runCatching {
                 startActivity(
                     Intent(
                         Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                         Uri.parse("package:$packageName")
                     )
                 )
-            } catch (ignored: Exception) {
             }
         }
     }
 
     private fun refresh() {
-
         updating = true
 
         // Будильник
@@ -405,4 +694,50 @@ class MainActivity : AppCompatActivity() {
 
         binding.tvRecommendation.text = recommendation
     }
+
+    companion object {
+        private const val DIAGNOSTICS_PREFS = "wakemind_diagnostics"
+        private const val KEY_LAST_CRASH = "last_uncaught_exception"
+        private const val KEY_PERMISSIONS_REQUESTED = "initial_permissions_requested"
+
+        @Volatile
+        private var crashHandlerInstalled = false
+        private val crashHandlerLock = Any()
+
+        @Suppress("DEPRECATION")
+        private fun buildCrashReport(
+            context: Context,
+            thread: Thread,
+            throwable: Throwable
+        ): String {
+            val stackTrace = StringWriter().also { writer ->
+                PrintWriter(writer).use { printWriter ->
+                    throwable.printStackTrace(printWriter)
+                }
+            }.toString()
+
+            val appVersion = runCatching {
+                context.packageManager.getPackageInfo(
+                    context.packageName,
+                    0
+                ).versionName ?: "неизвестна"
+            }.getOrElse {
+                "неизвестна"
+            }
+
+            return buildString {
+                appendLine("WakeMind — необработанное исключение")
+                appendLine("Дата: ${Date()}")
+                appendLine("Поток: ${thread.name} (id=${thread.id})")
+                appendLine("Устройство: ${Build.MANUFACTURER} ${Build.MODEL}")
+                appendLine("Оболочка/прошивка: ${Build.DISPLAY}")
+                appendLine("Android: ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
+                appendLine("Версия приложения: $appVersion")
+                appendLine()
+                appendLine("Стек-трейс:")
+                append(stackTrace)
+            }
+        }
+    }
 }
+ 
