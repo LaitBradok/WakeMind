@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+
+    <string name="app_name">WakeMind</string>
+    <string name="app_subtitle">Умный будильник</string>
+
+    <string name="alarm_title">Будильник</string>
+    <string name="alarm_enabled">Будильник включён</string>
+    <string name="alarm_disabled">Будильник выключен</string>
+    <string name="alarm_set">Установить время</string>
+    <string name="alarm_ringing">Пора просыпаться!</string>
+
+    <string name="sleep_title">Мой сон</string>
+    <string name="sleep_statistics">Статистика сна</string>
+    <string name="sleep_week">Последние 7 дней</string>
+    <string name="sleep_total">Общее время сна</string>
+    <string name="sleep_average">Среднее время сна</string>
+    <string name="wake_average">Среднее время подъёма</string>
+    <string name="sleep_balance">Баланс сна</string>
+    <string name="sleep_norm">Норма сна</string>
+    <string name="sleep_debt">Недосып</string>
+    <string name="sleep_surplus">Запас сна</string>
+    <string name="sleep_recommendation">Рекомендации</string>
+    <string name="sleep_bedtime">Рекомендуемое время отбоя</string>
+    <string name="sleep_no_data">Пока недостаточно данных</string>
+
+    <string name="tracker_title">Автоматический трекер сна</string>
+    <string name="tracker_active">Отслеживание сна включено</string>
+    <string name="tracker_inactive">Отслеживание сна выключено</string>
+    <string name="tracker_description">Оценка сна по активности экрана</string>
+
+    <string name="age_title">Возраст</string>
+    <string name="age_hint">Введите свой возраст</string>
+    <string name="age_save">Сохранить</string>
+
+    <string name="face_title">Доброе утро!</string>
+    <string name="face_search">Посмотрите в камеру</string>
+    <string name="face_found">Лицо обнаружено</string>
+    <string name="face_open_eyes">Откройте оба глаза</string>
+    <string name="face_hold">Держите глаза открытыми</string>
+    <string name="face_success">Вы проснулись!</string>
+    <string name="face_error">Камера недоступна</string>
+
+    <string name="emergency">Аварийное отключение</string>
+    <string name="math_title">Решите 3 примера подряд</string>
+    <string name="math_answer">Ваш ответ</string>
+    <string name="math_check">Проверить</string>
+    <string name="math_wrong">Ошибка! Начинаем заново</string>
+    <string name="math_correct">Правильно!</string>
+
+    <string name="settings">Настройки</string>
+    <string name="permissions">Разрешения</string>
+    <string name="cancel">Отмена</string>
+    <string name="save">Сохранить</string>
+    <string name="ok">ОК</string>
+
+    <string name="channel_alarm">Будильник</string>
+    <string name="channel_tracking">Мониторинг сна</string>
+
+</resources>
