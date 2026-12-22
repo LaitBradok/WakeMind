@@ -4,12 +4,13 @@ import android.Manifest
 import android.app.ActivityManager
 import android.app.AlertDialog
 import android.app.NotificationManager
-import android.app.TimePickerDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
+import android.graphics.Color
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
@@ -23,6 +24,7 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.ColorUtils
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.wakemind.alarm.alarm.AlarmScheduler
@@ -30,12 +32,19 @@ import com.wakemind.alarm.alarm.AlarmService
 import com.wakemind.alarm.data.AppPreferences
 import com.wakemind.alarm.databinding.ActivityMainBinding
 import com.wakemind.alarm.sleep.SleepCalculator
+import com.wakemind.alarm.sleep.SleepPlanner
 import com.wakemind.alarm.sleep.SleepTracker
 import com.wakemind.alarm.sleep.SleepTrackingService
+import com.wakemind.alarm.ui.TimePickerBottomSheet
 import com.wakemind.alarm.utils.TimeUtils
 import java.io.PrintWriter
 import java.io.StringWriter
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.temporal.ChronoUnit
 import java.util.Date
+import kotlin.math.roundToInt
 import kotlin.system.exitProcess
 
 class MainActivity : AppCompatActivity() {
@@ -89,6 +98,26 @@ class MainActivity : AppCompatActivity() {
 
         binding.btnSetTime.setOnClickListener {
             showTimePicker()
+        }
+
+        binding.tvAlarmTime.setOnClickListener {
+            showTimePicker()
+        }
+
+        supportFragmentManager.setFragmentResultListener(
+            TimePickerBottomSheet.REQUEST_KEY,
+            this
+        ) { _, result ->
+            onAlarmTimeChosen(
+                result.getInt(
+                    TimePickerBottomSheet.KEY_HOUR,
+                    prefs.alarmHour
+                ),
+                result.getInt(
+                    TimePickerBottomSheet.KEY_MINUTE,
+                    prefs.alarmMinute
+                )
+            )
         }
 
         binding.switchTracker.setOnCheckedChangeListener { _, checked ->
@@ -434,23 +463,43 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showTimePicker() {
-        TimePickerDialog(
-            this,
-            { _, hour, minute ->
-                prefs.setAlarmTime(hour, minute)
+        if (isFinishing || isDestroyed) return
 
-                if (prefs.alarmEnabled) {
-                    runCatching {
-                        AlarmScheduler.schedule(this)
-                    }
-                }
+        val manager = supportFragmentManager
 
-                refresh()
-            },
-            prefs.alarmHour,
-            prefs.alarmMinute,
-            true
-        ).show()
+        if (manager.isStateSaved) return
+        if (manager.findFragmentByTag(TimePickerBottomSheet.TAG) != null) return
+
+        runCatching {
+            TimePickerBottomSheet
+                .newInstance(prefs.alarmHour, prefs.alarmMinute)
+                .show(manager, TimePickerBottomSheet.TAG)
+        }.onFailure { error ->
+            Toast.makeText(
+                this,
+                "Не удалось открыть выбор времени: " +
+                    error.javaClass.simpleName,
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    private fun onAlarmTimeChosen(hour: Int, minute: Int) {
+        prefs.setAlarmTime(hour, minute)
+
+        if (prefs.alarmEnabled) {
+            runCatching {
+                AlarmScheduler.schedule(this)
+            }
+        } else {
+            Toast.makeText(
+                this,
+                "Время сохранено. Включите будильник переключателем",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+
+        refresh()
     }
 
     private fun onTrackerToggled(enabled: Boolean) {
@@ -693,6 +742,98 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.tvRecommendation.text = recommendation
+
+        runCatching { updateAlarmPlan(age) }
+        runCatching { updateVisualStats(stats) }
+    }
+
+    // Живой расчёт сна под временем будильника
+    private fun updateAlarmPlan(age: Int) {
+        val plan = SleepPlanner.plan(
+            prefs.alarmHour,
+            prefs.alarmMinute,
+            age
+        )
+
+        val color = ContextCompat.getColor(
+            this,
+            SleepPlanner.colorRes(plan.level)
+        )
+
+        binding.dotAlarmPlan.backgroundTintList =
+            ColorStateList.valueOf(color)
+
+        binding.tvAlarmPlan.text =
+            "Если лечь сейчас — сон " +
+                TimeUtils.formatDuration(plan.sleepMinutes) +
+                " (" + SleepPlanner.statusTitle(plan).lowercase() + ")\n" +
+                "Чтобы выспаться, лягте в ${plan.bedtime}"
+    }
+
+    // Кольцо недельного баланса и столбики по дням Пн–Вс
+    private fun updateVisualStats(stats: SleepCalculator.Statistics) {
+        val accentStart = ContextCompat.getColor(this, R.color.accent_start)
+        val accentEnd = ContextCompat.getColor(this, R.color.accent_end)
+
+        if (stats.recordedDays == 0) {
+            binding.sleepRing.setData(
+                0f,
+                "—",
+                "нет данных",
+                accentStart,
+                accentEnd
+            )
+        } else {
+            val expected = (stats.normMinutes * stats.recordedDays).toFloat()
+            val ratio = if (expected > 0f) {
+                stats.totalMinutes.toFloat() / expected
+            } else {
+                0f
+            }
+
+            val base = ContextCompat.getColor(
+                this,
+                when {
+                    ratio >= 0.95f -> R.color.success
+                    ratio >= 0.80f -> R.color.warning
+                    else -> R.color.error
+                }
+            )
+            val light = ColorUtils.blendARGB(base, Color.WHITE, 0.30f)
+
+            binding.sleepRing.setData(
+                ratio.coerceIn(0f, 1f),
+                "${(ratio * 100f).roundToInt()}%",
+                "недельной нормы",
+                base,
+                light
+            )
+        }
+
+        val zone = ZoneId.systemDefault()
+        val today = LocalDate.now(zone)
+        val monday = today.minusDays((today.dayOfWeek.value - 1).toLong())
+        val dayMinutes = LongArray(7)
+
+        for (record in prefs.getSleepRecords()) {
+            if (!record.isValid()) continue
+
+            val date = Instant.ofEpochMilli(record.wakeTime)
+                .atZone(zone)
+                .toLocalDate()
+
+            val index = ChronoUnit.DAYS.between(monday, date).toInt()
+
+            if (index in 0..6) {
+                dayMinutes[index] += record.durationMinutes
+            }
+        }
+
+        binding.weekBars.setData(
+            dayMinutes,
+            stats.normMinutes,
+            today.dayOfWeek.value - 1
+        )
     }
 
     companion object {
