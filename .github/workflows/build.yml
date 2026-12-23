@@ -1,4 +1,4 @@
-name: Build APK
+name: Build signed release APK
 
 on:
   push:
@@ -26,18 +26,92 @@ jobs:
         with:
           gradle-version: 8.9
 
-      - name: Build debug APK
-        run: gradle assembleDebug --stacktrace
+      - name: Prepare release keystore
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          SECRET_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          SECRET_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          SECRET_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
 
-      - name: Upload APK artifact
+          # Prefer a persistent key supplied through GitHub Secrets.
+          if [ -n "$RELEASE_KEYSTORE_BASE64" ]; then
+            echo "$RELEASE_KEYSTORE_BASE64" | base64 --decode > release.jks
+          fi
+
+          STORE_PASSWORD="$SECRET_STORE_PASSWORD"
+          KEY_PASSWORD="$SECRET_KEY_PASSWORD"
+          KEY_ALIAS="$SECRET_KEY_ALIAS"
+          if [ -z "$KEY_ALIAS" ]; then
+            KEY_ALIAS="wakemind"
+          fi
+
+          # Required fallback: generate release.jks only when it does not exist.
+          if [ ! -f release.jks ]; then
+            if [ -z "$STORE_PASSWORD" ]; then
+              STORE_PASSWORD="$(openssl rand -hex 24)"
+            fi
+            if [ -z "$KEY_PASSWORD" ]; then
+              KEY_PASSWORD="$STORE_PASSWORD"
+            fi
+
+            echo "No release.jks found; generating a new key with keytool."
+            keytool -genkeypair -v \
+              -keystore release.jks \
+              -storetype JKS \
+              -alias "$KEY_ALIAS" \
+              -keyalg RSA \
+              -keysize 4096 \
+              -validity 10000 \
+              -storepass "$STORE_PASSWORD" \
+              -keypass "$KEY_PASSWORD" \
+              -dname "CN=WakeMind, OU=Mobile, O=WakeMind, L=Moscow, ST=Moscow, C=RU"
+          fi
+
+          if [ -z "$STORE_PASSWORD" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "::error::An existing release.jks requires RELEASE_STORE_PASSWORD and RELEASE_KEY_PASSWORD secrets."
+            exit 1
+          fi
+
+          echo "::add-mask::$STORE_PASSWORD"
+          echo "::add-mask::$KEY_PASSWORD"
+          {
+            echo "RELEASE_STORE_FILE=$GITHUB_WORKSPACE/release.jks"
+            echo "RELEASE_STORE_PASSWORD=$STORE_PASSWORD"
+            echo "RELEASE_KEY_ALIAS=$KEY_ALIAS"
+            echo "RELEASE_KEY_PASSWORD=$KEY_PASSWORD"
+          } >> "$GITHUB_ENV"
+
+          # Fail early if the alias or either password is wrong.
+          keytool -list -v \
+            -keystore release.jks \
+            -storepass "$STORE_PASSWORD" \
+            -alias "$KEY_ALIAS"
+
+      - name: Ensure Gradle wrapper exists
+        run: |
+          if [ ! -f ./gradlew ]; then
+            gradle wrapper --gradle-version 8.9 --distribution-type bin
+          fi
+          chmod +x ./gradlew
+
+      - name: Build signed release APK
+        run: ./gradlew assembleRelease --stacktrace
+
+      - name: Upload signed APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: WakeMind-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          name: WakeMind-release-apk
+          path: app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+          retention-days: 14
 
-      - name: Publish release with APK
+      - name: Publish signed APK to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ github.run_number }}
-          name: WakeMind build ${{ github.run_number }}
-          files: app/build/outputs/apk/debug/*.apk
+          name: WakeMind release ${{ github.run_number }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: app/build/outputs/apk/release/app-release.apk
