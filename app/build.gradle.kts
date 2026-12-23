@@ -1,7 +1,20 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
+
+val keystoreProperties = Properties().apply {
+    val propertiesFile = rootProject.file("keystore.properties")
+    if (propertiesFile.exists()) {
+        propertiesFile.inputStream().use { load(it) }
+    }
+}
+
+fun releaseSetting(name: String): String? =
+    System.getenv(name)?.takeIf { it.isNotBlank() }
+        ?: keystoreProperties.getProperty(name)?.takeIf { it.isNotBlank() }
 
 android {
     namespace = "com.wakemind.alarm"
@@ -15,9 +28,20 @@ android {
         versionName = "1.0"
     }
 
+    signingConfigs {
+        create("release") {
+            storeFile = rootProject.file(releaseSetting("RELEASE_STORE_FILE") ?: "release.jks")
+            storePassword = releaseSetting("RELEASE_STORE_PASSWORD")
+            keyAlias = releaseSetting("RELEASE_KEY_ALIAS") ?: "wakemind"
+            keyPassword = releaseSetting("RELEASE_KEY_PASSWORD")
+        }
+    }
+
     buildTypes {
         release {
+            isDebuggable = false
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("release")
         }
     }
 
